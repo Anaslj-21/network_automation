@@ -1,0 +1,13 @@
+vlans:
+  - id: 10
+    name: USERS
+  - id: 20
+    name: VOICE
+
+interfaces:
+  - name: GigabitEthernet0/1
+    description: PC-Finance
+    vlan: 10
+  - name: GigabitEthernet0/2
+    description: IP-Phone
+    vlan: 20
