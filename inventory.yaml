@@ -5,3 +5,13 @@ devices:
     vars_file: vars/r1.yaml
     templates:
       - loopbacks.j2
+  - name: R2
+    host: devnetsandboxiosxec8k.cisco.com
+    device_type: cisco_ios
+    vars_file: vars/r1.yaml
+    templates: [loopbacks.j2]
+  - name: DEAD
+    host: 192.0.2.1
+    device_type: cisco_ios
+    vars_file: vars/r1.yaml
+    templates: [loopbacks.j2]
