@@ -14,6 +14,8 @@ from lib.connect import get_connection
 from lib.backup import backup_config
 from lib.push import push_config, ConfigPushError
 from lib.validate import validate_loopbacks, validate_vlans
+from lib.diff import missing_lines
+from lib.rollback import build_rollback
 
 log = logging.getLogger("netauto")
 
@@ -31,25 +33,57 @@ def setup_logging():
     return path
 
 
-# keep your existing run_validation() here, unchanged
+def run_validation(conn, vars_file):
+    """Return a list of problems. Empty list means PASS."""
+    with open(vars_file) as f:
+        data = yaml.safe_load(f)
+    problems = []
+    if "vlans" in data:
+        missing = validate_vlans(conn, data["vlans"])
+        problems += [f"VLAN {v['id']} missing" for v in missing]
+    if "loopbacks" in data:
+        problems += validate_loopbacks(conn, data["loopbacks"])
+    return problems
 
 
-def process_device(dev, dry_run, backup_only):
+def process_device(dev, dry_run, backup_only, simulate_failure):
     """Runs in a worker thread. Returns (name, status, details)."""
     name = dev["name"]
     try:
-        lines = render_config(dev["vars_file"], dev["templates"])
+        desired = render_config(dev["vars_file"], dev["templates"])
         with get_connection(dev) as conn:
             path = backup_config(conn, name)
+            before = path.read_text(encoding="utf-8")
             log.info("%s: backup saved to %s", name, path)
             if backup_only:
                 return name, "BACKUP OK", []
-            push_config(conn, lines, dry_run)
+
+            changes = missing_lines(desired, before)
+            if not changes:
+                log.info("%s: already matches, nothing to send", name)
+                return name, "NO CHANGE", []
             if dry_run:
-                return name, "DRY RUN", lines
+                push_config(conn, changes, dry_run=True)
+                return name, "DRY RUN", changes
+
+            push_config(conn, changes, save=False)  # running config only
             problems = run_validation(conn, dev["vars_file"])
+            if simulate_failure:
+                problems.append("simulated validation failure")
             log.info("%s: validation problems: %s", name, problems)
-            return name, ("PASS" if not problems else "FAIL"), problems
+
+            if not problems:
+                conn.save_config()
+                return name, "PASS", []
+
+            undo = build_rollback(changes, before)
+            log.warning("%s: validation failed, rolling back: %s", name, undo)
+            try:
+                push_config(conn, undo, save=False)
+            except ConfigPushError as e:
+                log.error("%s: ROLLBACK FAILED: %s", name, e)
+                return name, "FAIL (ROLLBACK FAILED)", problems + [str(e)]
+            return name, "FAIL (rolled back)", problems
     except NetmikoAuthenticationException:
         log.error("%s: authentication failed", name)
         return name, "ERROR (authentication failed)", []
@@ -65,12 +99,14 @@ def process_device(dev, dry_run, backup_only):
 
 
 @click.command()
-@click.option("--inventory", default="inventory.yaml")
+@click.option("--inventory", default="inventory.yaml", help="Inventory file")
 @click.option("--device", help="Run on one device only")
 @click.option("--dry-run", is_flag=True, help="Show config, do not apply")
-@click.option("--backup-only", is_flag=True)
+@click.option("--backup-only", is_flag=True, help="Only save backups")
 @click.option("--workers", default=5, help="Parallel connections")
-def main(inventory, device, dry_run, backup_only, workers):
+@click.option("--simulate-failure", is_flag=True, hidden=True,
+              help="Force validation to fail, to test rollback")
+def main(inventory, device, dry_run, backup_only, workers, simulate_failure):
     logfile = setup_logging()
     devices = load_inventory(inventory)
     if device:
@@ -81,7 +117,8 @@ def main(inventory, device, dry_run, backup_only, workers):
     log.info("Run started: %d devices, dry_run=%s", len(devices), dry_run)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(
-            lambda d: process_device(d, dry_run, backup_only), devices))
+            lambda d: process_device(d, dry_run, backup_only, simulate_failure),
+            devices))
 
     click.echo("\n=== Summary ===")
     for name, status, details in results:

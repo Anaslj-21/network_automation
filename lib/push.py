@@ -14,7 +14,7 @@ class ConfigPushError(Exception):
     pass
 
 
-def push_config(conn, lines, dry_run=False):
+def push_config(conn, lines, dry_run=False, save=True):
     if dry_run:
         log.info("DRY RUN: would send %d lines", len(lines))
         return "\n".join(lines)
@@ -23,7 +23,13 @@ def push_config(conn, lines, dry_run=False):
 
     errors = [l for l in output.splitlines() if any(m in l for m in ERROR_MARKERS)]
     if errors:
-        raise ConfigPushError("Device rejected config:\n" + "\n".join(errors))
+        raise ConfigPushError(
+            "Device rejected config:\n"
+            + "\n".join(errors)
+            + "\n--- full device output ---\n"
+            + output
+        )
 
-    conn.save_config()
+    if save:
+        conn.save_config()
     return output
